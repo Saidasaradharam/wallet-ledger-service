@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+asyncpg
+alembic
+redis
+pydantic
+pydantic-settings
+httpx
+pytest
+pytest-asyncio
+fakeredis
+python-dotenv
