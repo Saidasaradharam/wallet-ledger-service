@@ -1,55 +1,29 @@
 """
 Integration tests for the Wallet Service.
 
-Requirements:
-  - PostgreSQL running (docker compose up -d)
-  - Tests use a separate DB: walletdb_test (created automatically if it exists,
-    otherwise set TEST_DATABASE_URL env var to point to an available DB).
-  - By default the tests use walletdb (same as dev) with a full drop/recreate
-    cycle to keep setup simple. Override via TEST_DATABASE_URL if you need isolation.
-  - fakeredis is used so no real Redis connection is required.
-
 Run with:
+    docker compose up -d db
     pytest tests/test_wallet.py -v
+
+No real Redis required — fakeredis is used.
+TABLE SETUP / CLEANUP is handled entirely in conftest.py.
 """
 
-import os
 import uuid
 from datetime import datetime, timedelta, timezone
 
-# ---------------------------------------------------------------------------
-# MUST set DATABASE_URL before any app module is imported, so that
-# database.py's module-level create_async_engine() picks up the test URL.
-# ---------------------------------------------------------------------------
-_TEST_DB_URL = os.environ.get(
-    "TEST_DATABASE_URL",
-    "postgresql+asyncpg://wallet:wallet@localhost:5432/walletdb",
-)
-os.environ["DATABASE_URL"] = _TEST_DB_URL
-os.environ.setdefault("REDIS_URL", "redis://localhost:6379")
+import fakeredis.aioredis
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
 
-import fakeredis.aioredis  # noqa: E402
-import pytest  # noqa: E402
-import pytest_asyncio  # noqa: E402
-from httpx import ASGITransport, AsyncClient  # noqa: E402
-
-from app.database import Base, engine  # noqa: E402
-from app.main import app  # noqa: E402
-from app.redis_client import get_redis  # noqa: E402
+from app.database import engine
+from app.main import app
+from app.redis_client import get_redis
 
 
 # ---------------------------------------------------------------------------
-# Fixtures
+# Function-scoped fixtures
 # ---------------------------------------------------------------------------
-
-
-@pytest_asyncio.fixture(autouse=True)
-async def reset_db():
-    """Drop all tables before each test so every test starts from a clean slate.
-    The FastAPI lifespan (triggered by AsyncClient context) then runs create_all."""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-    yield
 
 
 @pytest_asyncio.fixture()
@@ -60,14 +34,15 @@ async def fake_redis():
 
 
 @pytest_asyncio.fixture()
-async def client(fake_redis):
-    """HTTP client pointed at the ASGI app.
-    Entering the context triggers the FastAPI lifespan which runs create_all."""
+async def client(cleanup, fake_redis):
+    """
+    Dispose the pool BEFORE opening the client so the app starts each test
+    with brand-new asyncpg connections — no stale state from previous tests.
+    Depends on `cleanup` (defined in conftest.py) to guarantee ordering.
+    """
+    await engine.dispose()
 
-    async def override_get_redis():
-        return fake_redis
-
-    app.dependency_overrides[get_redis] = override_get_redis
+    app.dependency_overrides[get_redis] = lambda: fake_redis
 
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
@@ -97,10 +72,7 @@ async def _credit(
 ) -> dict:
     resp = await ac.post(
         f"/api/v1/wallets/{wallet_id}/credit",
-        json={
-            "amount": amount,
-            "idempotency_key": idem_key or str(uuid.uuid4()),
-        },
+        json={"amount": amount, "idempotency_key": idem_key or str(uuid.uuid4())},
     )
     assert resp.status_code == 201, resp.text
     return resp.json()
@@ -111,7 +83,6 @@ async def _credit(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
 async def test_create_wallet(client: AsyncClient):
     resp = await client.post("/api/v1/wallets", json={"user_id": "alice"})
 
@@ -122,18 +93,17 @@ async def test_create_wallet(client: AsyncClient):
     assert "created_at" in data
 
 
-@pytest.mark.asyncio
 async def test_credit_wallet(client: AsyncClient):
     wallet = await _create_wallet(client)
-    await _credit(client, wallet["id"], "200.00")
+    tx = await _credit(client, wallet["id"], "200.00")
+
+    assert tx["running_balance"] == "200.00"
 
     resp = await client.get(f"/api/v1/wallets/{wallet['id']}/balance")
-
     assert resp.status_code == 200
     assert resp.json()["balance"] == "200.00"
 
 
-@pytest.mark.asyncio
 async def test_debit_wallet(client: AsyncClient):
     wallet = await _create_wallet(client)
     await _credit(client, wallet["id"], "200.00")
@@ -143,12 +113,12 @@ async def test_debit_wallet(client: AsyncClient):
         json={"amount": "50.00", "idempotency_key": str(uuid.uuid4())},
     )
     assert debit_resp.status_code == 201
+    assert debit_resp.json()["running_balance"] == "150.00"
 
     balance_resp = await client.get(f"/api/v1/wallets/{wallet['id']}/balance")
     assert balance_resp.json()["balance"] == "150.00"
 
 
-@pytest.mark.asyncio
 async def test_insufficient_balance(client: AsyncClient):
     wallet = await _create_wallet(client)
     await _credit(client, wallet["id"], "100.00")
@@ -159,23 +129,33 @@ async def test_insufficient_balance(client: AsyncClient):
     )
 
     assert resp.status_code == 422
-    assert "Insufficient balance" in resp.json()["detail"]
+    detail = resp.json()["detail"]
+    assert detail["error"] == "Insufficient balance"
+    assert detail["current_balance"] == 100.0
+    assert detail["requested"] == 200.0
 
 
-@pytest.mark.asyncio
 async def test_idempotency(client: AsyncClient):
     wallet = await _create_wallet(client)
     idem_key = str(uuid.uuid4())
 
-    # Same idempotency_key sent twice — second call must be a no-op
-    await _credit(client, wallet["id"], "200.00", idem_key=idem_key)
-    await _credit(client, wallet["id"], "200.00", idem_key=idem_key)
+    first = await _credit(client, wallet["id"], "200.00", idem_key=idem_key)
+    assert first["is_duplicate"] is False
 
-    resp = await client.get(f"/api/v1/wallets/{wallet['id']}/balance")
-    assert resp.json()["balance"] == "200.00"  # not 400.00
+    # Replay with same idempotency_key
+    resp = await client.post(
+        f"/api/v1/wallets/{wallet['id']}/credit",
+        json={"amount": "200.00", "idempotency_key": idem_key},
+    )
+    assert resp.status_code == 200
+    assert resp.headers.get("x-idempotent-replayed") == "true"
+    assert resp.json()["is_duplicate"] is True
+
+    # Balance must be 200, not 400
+    balance_resp = await client.get(f"/api/v1/wallets/{wallet['id']}/balance")
+    assert balance_resp.json()["balance"] == "200.00"
 
 
-@pytest.mark.asyncio
 async def test_statement(client: AsyncClient):
     wallet = await _create_wallet(client)
     await _credit(client, wallet["id"], "200.00")
@@ -196,9 +176,7 @@ async def test_statement(client: AsyncClient):
     )
 
     assert resp.status_code == 200
-    data = resp.json()
-    events = data["events"]
-
+    events = resp.json()["events"]
     assert len(events) == 2
     assert events[0]["event_type"] == "credit"
     assert events[0]["running_balance"] == "200.00"
